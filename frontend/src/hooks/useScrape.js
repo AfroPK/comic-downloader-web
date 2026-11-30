@@ -1,14 +1,37 @@
-import { useState, useCallback } from 'react';
-
+import { useState, useCallback, useEffect } from 'react';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
+const RECENT_STORAGE_KEY = 'comic_downloader_recent_v1';
+const MAX_RECENT = 5;
 
 // Poll fetches must never hit the HTTP cache: the server returns JSON with an
 // ETag, and a cached "pending" body would make the poller miss the real
 // "done" transition.
 const NO_STORE = { cache: 'no-store' };
+
+function loadRecentComics() {
+  try {
+    const raw = window.localStorage.getItem(RECENT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, MAX_RECENT) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentComic(entry) {
+  try {
+    const existing = loadRecentComics().filter((item) => item.url !== entry.url);
+    const updated = [entry, ...existing].slice(0, MAX_RECENT);
+    window.localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(updated));
+    return updated;
+  } catch {
+    return [];
+  }
+}
 
 function dataUrlToBlob(dataUrl) {
   const [header, base64] = dataUrl.split(',');
@@ -22,7 +45,7 @@ function dataUrlToBlob(dataUrl) {
 }
 
 function sanitizeFileName(str) {
-  return str.replace(/[^a-zA-Z0-9#]/g, '');
+  return str.replace(/[^a-zA-Z0-9#_-]/g, '').slice(0, 120) || 'chapter';
 }
 
 // Re-encode a page to JPEG. Pages from these sites are often served as WebP,
@@ -41,7 +64,7 @@ async function toJpegBlob(blob) {
     if (bmp.close) bmp.close();
     const out = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.92));
     return out || blob;
-  } catch (e) {
+  } catch {
     return blob;
   }
 }
@@ -60,14 +83,8 @@ async function createCbzBlob(images) {
   return zip.generateAsync({ type: 'blob' });
 }
 
-// Single-poller status poller.
-//
-// Previously this opened an EventSource at a non-existent SSE endpoint AND ran
-// a redundant "initial check" fetch in addition to the interval poll — three
-// concurrent readers of a delete-after-fetch job. When the large result body was
-// still streaming, a concurrent poll hit the already-deleted job (404, no
-// `status` field) and rejected the whole download before it could resolve.
-// One in-flight-guarded poller removes that race.
+// Single-poller status poller with an in-flight guard so concurrent polls
+// never race on delete-after-fetch jobs.
 function pollJob(jobId, endpoint, onProgressCallback, intervalMs = 2000) {
   return new Promise((resolve, reject) => {
     let inFlight = false;
@@ -80,7 +97,7 @@ function pollJob(jobId, endpoint, onProgressCallback, intervalMs = 2000) {
     };
 
     const tick = async () => {
-      if (inFlight || settled) return; // don't overlap requests
+      if (inFlight || settled) return;
       inFlight = true;
       try {
         const res = await fetch(`${API_BASE}${endpoint}/${jobId}`, NO_STORE);
@@ -94,7 +111,6 @@ function pollJob(jobId, endpoint, onProgressCallback, intervalMs = 2000) {
           stop();
           reject(new Error(data.error || 'Job failed'));
         } else if (!data.status) {
-          // Job is gone before we captured a result (expired/cleaned up).
           stop();
           reject(new Error('Job no longer available. Please try again.'));
         } else if (onProgressCallback && data.total > 0) {
@@ -110,7 +126,6 @@ function pollJob(jobId, endpoint, onProgressCallback, intervalMs = 2000) {
       }
     };
 
-    // Kick off immediately, then on interval.
     tick();
     timer = setInterval(tick, intervalMs);
   });
@@ -124,8 +139,45 @@ function useScrape() {
   const [error, setError] = useState('');
   const [progress, setProgress] = useState(0);
   const [downloadingChapterIndex, setDownloadingChapterIndex] = useState(null);
+  const [downloadedIndices, setDownloadedIndices] = useState(() => new Set());
   const [downloadProgress, setDownloadProgress] = useState({ current: 0, total: 0 });
-  const [fullDownloadProgress, setFullDownloadProgress] = useState({ chapterIndex: 0, totalChapters: 0, imageCurrent: 0, imageTotal: 0 });
+  const [fullDownloadProgress, setFullDownloadProgress] = useState({
+    currentChapter: 0,
+    totalChapters: 0,
+    imageCurrent: 0,
+    imageTotal: 0,
+    chapterTitle: '',
+    phase: '',
+  });
+  const [recentComics, setRecentComics] = useState(() => loadRecentComics());
+
+  useEffect(() => {
+    setRecentComics(loadRecentComics());
+  }, []);
+
+  const clearError = useCallback(() => {
+    setError('');
+  }, []);
+
+  const reset = useCallback(() => {
+    setStatus('idle');
+    setComicTitle('');
+    setChapters([]);
+    setComicUrl('');
+    setError('');
+    setProgress(0);
+    setDownloadingChapterIndex(null);
+    setDownloadedIndices(new Set());
+    setDownloadProgress({ current: 0, total: 0 });
+    setFullDownloadProgress({
+      currentChapter: 0,
+      totalChapters: 0,
+      imageCurrent: 0,
+      imageTotal: 0,
+      chapterTitle: '',
+      phase: '',
+    });
+  }, []);
 
   const scrape = useCallback(async (url) => {
     setStatus('scraping');
@@ -133,14 +185,15 @@ function useScrape() {
     setChapters([]);
     setComicTitle('');
     setComicUrl(url);
-    setProgress(0);
+    setProgress(5);
+    setDownloadedIndices(new Set());
 
     let progressInterval;
 
     try {
       progressInterval = setInterval(() => {
-        setProgress(prev => (Math.min(95, prev + Math.random() * 15)));
-      }, 500);
+        setProgress((prev) => Math.min(92, prev + Math.max(1.5, (95 - prev) * 0.12)));
+      }, 600);
 
       const response = await fetch(`${API_BASE}/scrape`, {
         method: 'POST',
@@ -156,15 +209,29 @@ function useScrape() {
 
       const { jobId } = await response.json();
 
-      const result = await pollJob(jobId, '/scrape', (current) => {
-        setProgress(Math.max(10, current));
-      }, 1500);
+      const result = await pollJob(
+        jobId,
+        '/scrape',
+        (current) => {
+          setProgress(Math.max(10, current));
+        },
+        1500
+      );
 
       clearInterval(progressInterval);
       setComicTitle(result.comicTitle);
       setChapters(result.chapters);
       setProgress(100);
       setStatus('done');
+
+      if (result.comicTitle && Array.isArray(result.chapters) && result.chapters.length > 0) {
+        const updated = saveRecentComic({
+          title: result.comicTitle,
+          url,
+          chapterCount: result.chapters.length,
+        });
+        setRecentComics(updated);
+      }
     } catch (err) {
       clearInterval(progressInterval);
       setError(err.message);
@@ -202,9 +269,14 @@ function useScrape() {
       }
 
       const content = await createCbzBlob(result.images);
-      const fileName = `${sanitizeFileName(chapterTitle || ('Chapter ' + (index + 1)))}.cbz`;
+      const fileName = `${sanitizeFileName(chapterTitle || `Chapter_${index + 1}`)}.cbz`;
       saveAs(content, fileName);
 
+      setDownloadedIndices((prev) => {
+        const next = new Set(prev);
+        next.add(index);
+        return next;
+      });
       setStatus('done');
       setDownloadingChapterIndex(null);
     } catch (err) {
@@ -217,7 +289,14 @@ function useScrape() {
   const downloadFullComic = useCallback(async () => {
     setStatus('downloading-full');
     setError('');
-    setFullDownloadProgress({ chapterIndex: 0, totalChapters: chapters.length, imageCurrent: 0, imageTotal: 0 });
+    setFullDownloadProgress({
+      currentChapter: 0,
+      totalChapters: chapters.length,
+      imageCurrent: 0,
+      imageTotal: 0,
+      chapterTitle: '',
+      phase: 'starting',
+    });
 
     try {
       if (!comicUrl) {
@@ -240,7 +319,7 @@ function useScrape() {
 
       let fileName = '';
       while (true) {
-        await new Promise(r => setTimeout(r, 3000));
+        await new Promise((r) => setTimeout(r, 3000));
         const statusRes = await fetch(`${API_BASE}/download-full/${jobId}`, NO_STORE);
         const data = await statusRes.json();
 
@@ -253,15 +332,14 @@ function useScrape() {
           break;
         }
 
-        if (data.totalChapters > 0) {
-          setFullDownloadProgress({
-            chapterIndex: (data.currentChapter || 0) - 1,
-            totalChapters: data.totalChapters,
-            imageCurrent: data.imageCurrent || 0,
-            imageTotal: data.imageTotal || 0,
-            chapterTitle: data.chapterTitle,
-          });
-        }
+        setFullDownloadProgress({
+          currentChapter: data.currentChapter || 0,
+          totalChapters: data.totalChapters || chapters.length,
+          imageCurrent: data.imageCurrent || 0,
+          imageTotal: data.imageTotal || 0,
+          chapterTitle: data.chapterTitle || '',
+          phase: data.status || 'working',
+        });
       }
 
       const downloadUrl = `${API_BASE}/download-file/${jobId}`;
@@ -284,15 +362,20 @@ function useScrape() {
   return {
     status,
     comicTitle,
+    comicUrl,
     chapters,
     error,
     progress,
     downloadingChapterIndex,
+    downloadedIndices,
     downloadProgress,
     fullDownloadProgress,
+    recentComics,
     scrape,
     downloadChapter,
     downloadFullComic,
+    clearError,
+    reset,
   };
 }
 
