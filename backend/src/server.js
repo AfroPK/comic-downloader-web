@@ -4,7 +4,11 @@ const fs = require('fs');
 const path = require('path');
 const { scrapeComic: scrapeComicGeneric } = require('./scrape');
 const { scrapeChapter: scrapeChapterGeneric } = require('./scrape-chapter');
-const { scrapeComic: scrapeComicXoxo, scrapeChapter: scrapeChapterXoxo } = require('./scrapers/xoxocomic');
+const {
+  scrapeComic: scrapeComicXoxo,
+  scrapeChapter: scrapeChapterXoxo,
+  normalizeComicUrl: normalizeXoxoComicUrl,
+} = require('./scrapers/xoxocomic');
 const { isAllowedUrl } = require('./config');
 
 const app = express();
@@ -215,6 +219,9 @@ app.post('/api/download-full', async (req, res) => {
         const comicId = batcaveMatch[1];
         targetUrl = `https://batcave.biz/${comicId}-`;
         console.log(`[server] Converted batcave chapter URL to comic URL: ${targetUrl}`);
+      } else if (urlStr.includes('xoxocomic.com')) {
+        targetUrl = normalizeXoxoComicUrl(urlStr);
+        console.log(`[server] Normalized xoxocomic URL to comic URL: ${targetUrl}`);
       }
 
       const { scrapeComic } = getScraper(targetUrl);

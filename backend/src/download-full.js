@@ -4,6 +4,7 @@ const JSZip = require('jszip');
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth')();
 puppeteer.use(StealthPlugin);
+const { fetchChapterImageUrls, fetchImageBytes } = require('./scrapers/xoxocomic');
 
 const TMP_DIR = process.env.TMPDIR || (process.platform === 'win32' ? 'C:\\\\Temp' : '/tmp');
 
@@ -246,6 +247,40 @@ async function createMasterZipFromDisk(cbzPaths) {
   return zip; 
 }
 
+async function downloadXoxoImagesToDisk(imageUrls, outputDir, referer, onProgress) {
+  ensureDir(outputDir);
+  const downloaded = [];
+  let htmlFailures = 0;
+
+  for (let i = 0; i < imageUrls.length; i++) {
+    const imgUrl = imageUrls[i];
+    const res = await fetchImageBytes(imgUrl, referer);
+    if (!res.ok) {
+      if (res.reason === 'html-response') {
+        htmlFailures++;
+        if (downloaded.length === 0 && htmlFailures >= Math.min(3, imageUrls.length)) {
+          throw new Error('xoxocomic.com returned 404/HTML pages instead of images for this issue');
+        }
+      }
+      console.error(`[download-full] Skipped xoxocomic image ${i + 1} (${res.reason}): ${imgUrl}`);
+      continue;
+    }
+
+    const ext = /png/.test(res.contentType)
+      ? 'png'
+      : /webp/.test(res.contentType)
+        ? 'webp'
+        : /avif/.test(res.contentType)
+          ? 'avif'
+          : 'jpg';
+    const filePath = path.join(outputDir, `page_${String(i + 1).padStart(3, '0')}.${ext}`);
+    fs.writeFileSync(filePath, res.buffer);
+    downloaded.push(filePath);
+    if (onProgress) onProgress(downloaded.length, imageUrls.length);
+  }
+  return downloaded;
+}
+
 // Main download function
 async function downloadFullComic(comicUrl, jobDir, onProgress, comicInfo) {
   const { comicTitle, chapters } = comicInfo;
@@ -262,32 +297,48 @@ async function downloadFullComic(comicUrl, jobDir, onProgress, comicInfo) {
   let page = null;
   let failedChapters = [];
   try {
-    browser = await createBrowser();
-    page = await setupPage(browser, `${baseUrl}/`);
+    if (!isXoxo) {
+      browser = await createBrowser();
+      page = await setupPage(browser, `${baseUrl}/`);
+    }
     onProgress('downloading-chapters', 0, chapters.length);
     const cbzPaths = [];
-    const cookies = await page.cookies();
-    const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
 
     for (let i = 0; i < chapters.length; i++) {
       const chapter = chapters[i];
       onProgress('downloading-chapters', i + 1, chapters.length, chapter.title);
 
       try {
-        const imageUrls = await extractChapterImageUrls(page, chapter.url, isXoxo);
-        if (!imageUrls || imageUrls.length === 0) {
-          throw new Error('No image URLs extracted.');
-        }
-        console.log(`[download-full] Chapter ${i + 1}: ${imageUrls.length} images`);
+        let downloadedImages;
+        if (isXoxo) {
+          const { allPagesUrl, imageUrls } = await fetchChapterImageUrls(chapter.url);
+          if (!imageUrls || imageUrls.length === 0) {
+            throw new Error('No image URLs extracted.');
+          }
+          console.log(`[download-full] Chapter ${i + 1}: ${imageUrls.length} images (xoxocomic HTTP)`);
+          const chapterDir = path.join(jobDir, `chapter_${i}`);
+          downloadedImages = await downloadXoxoImagesToDisk(
+            imageUrls,
+            chapterDir,
+            allPagesUrl,
+            (current, total) => onProgress('downloading-images', current, total, chapter.title)
+          );
+        } else {
+          const imageUrls = await extractChapterImageUrls(page, chapter.url, false);
+          if (!imageUrls || imageUrls.length === 0) {
+            throw new Error('No image URLs extracted.');
+          }
+          console.log(`[download-full] Chapter ${i + 1}: ${imageUrls.length} images`);
 
-        const chapterDir = path.join(jobDir, `chapter_${i}`);
-        const downloadedImages = await downloadImagesToDisk(
-          page,
-          imageUrls,
-          chapterDir,
-          chapter.url,
-          (current, total) => onProgress('downloading-images', current, total, chapter.title)
-        );
+          const chapterDir = path.join(jobDir, `chapter_${i}`);
+          downloadedImages = await downloadImagesToDisk(
+            page,
+            imageUrls,
+            chapterDir,
+            chapter.url,
+            (current, total) => onProgress('downloading-images', current, total, chapter.title)
+          );
+        }
 
         if (downloadedImages.length === 0) {
             throw new Error('All images failed to download.');
